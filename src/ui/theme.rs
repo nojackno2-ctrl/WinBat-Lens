@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use crate::models::StatusClass;
+use crate::win;
 
 pub const BG_DARK: Color32 = Color32::from_rgb(0x07, 0x0A, 0x0E);
 pub const BG_CARD: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1D);
@@ -147,9 +148,18 @@ pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
-fn read_system_font(file_name: &str) -> Option<Vec<u8>> {
+/// 依偏好順序排列的 CJK 字型檔。
+const CJK_FONTS: [&str; 5] = ["msjh.ttc", "msjh.ttf", "msyh.ttc", "mingliu.ttc", "simsun.ttc"];
+
+/// CJK 字型動輒 20 MB，且 egui 會把自有 (owned) 的字型資料再完整複製一份；以唯讀
+/// 檔案映射提供時兩份都不需要，只有實際用到的字形會佔用記憶體。
+fn system_font(file_name: &str) -> Option<FontData> {
     let windows = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot"))?;
-    std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file_name)).ok()
+    let path = std::path::Path::new(&windows).join("Fonts").join(file_name);
+    match win::map_file(&path) {
+        Some(bytes) => Some(FontData::from_static(bytes)),
+        None => std::fs::read(&path).ok().map(FontData::from_owned),
+    }
 }
 
 /// 載入系統字型：Segoe UI 為主，微軟正黑體（或其他 CJK 字型）補上中文字形。
@@ -158,15 +168,15 @@ fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut ui_fonts = Vec::new();
 
-    if let Some(bytes) = read_system_font("segoeui.ttf") {
-        fonts.font_data.insert("segoe-ui".into(), Arc::new(FontData::from_owned(bytes)));
+    if let Some(font) = system_font("segoeui.ttf") {
+        fonts.font_data.insert("segoe-ui".into(), Arc::new(font));
         ui_fonts.push("segoe-ui".to_string());
     }
 
     // 第一個找得到的 CJK 字型。
-    for file_name in ["msjh.ttc", "msjh.ttf", "msyh.ttc", "mingliu.ttc", "simsun.ttc"] {
-        if let Some(bytes) = read_system_font(file_name) {
-            fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
+    for file_name in CJK_FONTS {
+        if let Some(font) = system_font(file_name) {
+            fonts.font_data.insert("cjk".into(), Arc::new(font));
             ui_fonts.push("cjk".to_string());
             break;
         }
@@ -249,6 +259,23 @@ pub fn apply(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 映射的字型必須真的能排出中文，而不是缺字方塊；沒有任何 CJK 字型的機器略過。
+    #[test]
+    fn mapped_system_fonts_cover_chinese() {
+        let Some(font) = CJK_FONTS.iter().find_map(|name| system_font(name)) else { return };
+        assert!(matches!(font.font, std::borrow::Cow::Borrowed(_)), "font was copied instead of mapped");
+
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        // Chinese only: egui reports a glyph as missing whenever it comes from
+        // the same face as the replacement character, as monospace Latin does.
+        for id in [FontId::proportional(13.0), mono(13.0)] {
+            assert!(ctx.fonts_mut(|fonts| fonts.has_glyphs(&id, "電池健康度與即時硬體耗電監測")), "{id:?}");
+        }
+    }
 
     #[test]
     fn health_colour_boundaries_match_the_report_parser() {

@@ -80,7 +80,7 @@ fn hardware_row(ui: &mut Ui, label: &str, sub: &str, value: &str, color: Color32
 }
 
 /// 分頁一：全系統硬體功耗分佈。
-pub fn real_time(ui: &mut Ui, live: &Live, animate: bool) {
+pub fn real_time(ui: &mut Ui, live: &Live, motion_time: Option<f64>) {
     let Some(state) = &live.state else {
         empty_state(ui, pick("正在讀取硬體感測器…", "Reading hardware sensors…"));
         return;
@@ -88,7 +88,7 @@ pub fn real_time(ui: &mut Ui, live: &Live, animate: bool) {
 
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        hero_card(ui, state, animate);
+        hero_card(ui, state, motion_time);
         ui.add_space(2.0);
         metric_tiles(ui, state);
         ui.add_space(2.0);
@@ -98,12 +98,12 @@ pub fn real_time(ui: &mut Ui, live: &Live, animate: bool) {
     });
 }
 
-fn hero_card(ui: &mut Ui, state: &RealTimePowerState, animate: bool) {
+fn hero_card(ui: &mut Ui, state: &RealTimePowerState, motion_time: Option<f64>) {
     let status = present::hero_status(state);
 
     card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        widgets::power_schematic(ui, state, &status, animate);
+        widgets::power_schematic(ui, state, &status, motion_time);
 
         ui.horizontal_wrapped(|ui| {
             // The short label keeps the pill compact; the tooltip carries the

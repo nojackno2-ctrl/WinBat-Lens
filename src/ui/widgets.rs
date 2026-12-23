@@ -173,8 +173,8 @@ fn conduit(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32, phase:
 }
 
 /// 即時功耗主視覺：市電節點 → 電源管理中樞（即時瓦數）→ 電池容器。
-/// 粒子的方向就是能量實際流動的方向。
-pub fn power_schematic(ui: &mut Ui, state: &RealTimePowerState, status: &HeroStatus, animate: bool) {
+/// 粒子的方向就是能量實際流動的方向。`motion_time` 為動畫已播放的秒數；None 時不畫粒子。
+pub fn power_schematic(ui: &mut Ui, state: &RealTimePowerState, status: &HeroStatus, motion_time: Option<f64>) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 132.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
@@ -190,7 +190,7 @@ pub fn power_schematic(ui: &mut Ui, state: &RealTimePowerState, status: &HeroSta
     let hub_rect = Rect::from_center_size(pos2(rect.center().x, mid_y), vec2(hub_width, 96.0));
 
     // 動畫相位：每 1.6 秒走完一段管線
-    let phase = animate.then(|| (ui.input(|input| input.time) / 1.6).fract() as f32);
+    let phase = motion_time.map(|time| (time / 1.6).fract() as f32);
     let (ac_phase, battery_phase) = match status.flow {
         EnergyFlow::Charging => (phase, phase),
         EnergyFlow::Discharging => (None, phase),

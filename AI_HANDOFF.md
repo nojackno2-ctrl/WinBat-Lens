@@ -1,5 +1,25 @@
 # Project State & Handoff
 
+## 2026-12-23 Claude：效能最佳化（記憶體、喚醒次數、背景重繪）
+
+- 使用者要求「最佳化」。先量測再修改；版本號維持 2.0.1，未發行新版。
+- **字型改用唯讀檔案映射**（`win::map_file`、`ui/theme.rs`）：epaint 0.36.2 的 `blob_from_font_data` 會把 owned 字型整份再複製一次，21 MB 的 `msjh.ttc` 因此在堆積中有兩份。映射失敗時退回原本的整份讀取。
+- **監測執行緒不再每 100 ms 輪詢**（`monitor.rs`）：改以 Condvar 等待，由 `Shared::wake_monitor` 在托盤還原與結束時喚醒。日後若新增需要立即取樣的情境，必須呼叫它。
+- **`--background` 啟動補上工作集修剪**：原本只在 `hide_to_tray` 執行，背景啟動永遠走不到。
+- **視窗失去焦點時暫停能量粒子**（`MotionClock`）：粒子停在原位，取得焦點後從原處繼續；數值仍每秒更新。這是可見的行為變更。聚焦時維持 30 fps，成本未改變。
+- 量測（桌機、RTX 4080、release 版，新舊交錯各 3 次取中位數，舊 → 新）：
+  - 隱藏於托盤：Private 142.6 → 100.0 MB；工作集 146.7 → 7.4 MB（修剪效果，不代表已配置記憶體減少）；context switch 24.9 → 15.2 次/秒；CPU 2.08 → 1.72 Mcycles/s（原本就極低）。
+  - 視窗顯示：Private 156.0 → 113.9 MB。
+  - 動畫成本：以同一個實驗版在失焦且動畫啟用時量得 181／205 Mcycles/s，關閉動畫為 18（各僅 1–2 次）；關閉 vsync 反而升至 366，故未採用。
+- 舊紀錄疑慮「隱藏 10 秒用掉 0.34 s CPU」：release 版未重現（約 0.04% 單核）。
+- 驗證：fmt、clippy `-D warnings`、`cargo test --locked` 80/80、`cargo build --release --locked` 通過。實機確認 `--background` 保持隱藏、具名事件還原、`WM_CLOSE` 隱藏至托盤且行程存活、具名事件正常結束 (exit code 0)。
+- **未驗證**：
+  - 最終版在「系統動畫開啟」時的端到端 CPU。量測後段 Windows 動畫設定為關閉（使用者設定，未更動），失焦停止重繪由單元測試 `decorative_motion_only_drives_repaints_while_focused` 驗證。
+  - 畫面目視：螢幕擷取失敗，中文字形以 `mapped_system_fonts_cover_chinese` 測試驗證。
+  - 電池相關路徑（本機無電池）。
+- 量測注意：`SPI_GETCLIENTAREAANIMATION` 關閉或視窗被遮住時不會有動畫重繪，可見模式數據會差十倍以上；`Process.MainWindowHandle` 可能抓到 winit 的 16×16 輔助視窗，須改用 `EnumWindows`。
+- 待評估：NVML 每次取樣都會查詢獨顯功耗，在 Optimus 筆電上可能妨礙獨顯進入休眠；需要實機確認，本次未更動。
+
 ## 2026-10-23 Claude：發布 v2.0.1（預發行版）
 
 - 使用者要求「發布執行檔」。版本由 2.0.0 升為 2.0.1（`Cargo.toml`／`Cargo.lock`／README 徽章與示意圖），內容為 `854ae6f` 的背景啟動視窗修正。

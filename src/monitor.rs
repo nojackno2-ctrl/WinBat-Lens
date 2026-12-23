@@ -5,8 +5,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use chrono::Local;
 
@@ -15,6 +15,7 @@ use crate::history::{PowerHistory, VoltageHistory};
 use crate::models::RealTimePowerState;
 use crate::realtime::Sampler;
 use crate::tray::Tray;
+use crate::win;
 
 /// 60 秒波形圖保留的取樣點數。
 pub const MAX_CHART_POINTS: usize = 60;
@@ -68,6 +69,9 @@ pub struct Shared {
     pub check_requested: AtomicBool,
     pub exit_requested: AtomicBool,
     pub auto_start_changed: AtomicBool,
+    /// Set by [`Shared::wake_monitor`] and consumed by the monitoring thread.
+    wake_monitor: Mutex<bool>,
+    monitor_woken: Condvar,
 }
 
 impl Shared {
@@ -85,7 +89,28 @@ impl Shared {
             check_requested: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
             auto_start_changed: AtomicBool::new(false),
+            wake_monitor: Mutex::new(false),
+            monitor_woken: Condvar::new(),
         }
+    }
+
+    /// Ends the monitoring thread's current wait: after a restore from the
+    /// tray, so the window gets a fresh sample instead of one up to 5 s old,
+    /// and on exit.
+    pub fn wake_monitor(&self) {
+        *self.wake_monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.monitor_woken.notify_all();
+    }
+
+    /// Sleeps for `interval` without polling. A wake-up sent before the wait
+    /// began still counts, so none can be lost. Returns true if woken early.
+    fn wait_for_next_sample(&self, interval: Duration) -> bool {
+        let woken = self.wake_monitor.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut woken, _) = self
+            .monitor_woken
+            .wait_timeout_while(woken, interval, |woken| !*woken)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *woken)
     }
 
     /// A panic while holding the lock must not take the whole app down with a
@@ -133,6 +158,10 @@ pub fn spawn(shared: Arc<Shared>, tray: Option<Arc<Tray>>, wake_ui: impl Fn() + 
         // is exactly why it happens here and not on the UI thread.
         let mut sampler = Sampler::new();
 
+        // A `--background` start never passes through hide-to-tray, which is
+        // where the working set is otherwise trimmed.
+        let mut trim_pending = shared.hidden.load(Ordering::Relaxed);
+
         #[cfg(debug_assertions)]
         let demo = std::env::var("WINBAT_LENS_DEMO").ok();
         #[cfg(debug_assertions)]
@@ -161,15 +190,12 @@ pub fn spawn(shared: Arc<Shared>, tray: Option<Arc<Tray>>, wake_ui: impl Fn() + 
                 wake_ui();
             }
 
-            // Sleep in short slices so a restore from the tray gets a fresh
-            // sample promptly instead of waiting out the 5 s background tick.
-            let interval = if hidden { HIDDEN_INTERVAL } else { VISIBLE_INTERVAL };
-            let started = Instant::now();
-            while started.elapsed() < interval {
-                std::thread::sleep(Duration::from_millis(100));
-                if shared.exit_requested.load(Ordering::Relaxed) || (hidden && !shared.hidden.load(Ordering::Relaxed)) {
-                    break;
-                }
+            shared.wait_for_next_sample(if hidden { HIDDEN_INTERVAL } else { VISIBLE_INTERVAL });
+
+            // One full background interval after start-up, by which time
+            // everything only start-up needed has gone idle.
+            if std::mem::take(&mut trim_pending) && shared.hidden.load(Ordering::Relaxed) {
+                win::trim_working_set();
             }
         }
     });
@@ -201,6 +227,25 @@ mod tests {
         let sample = ChartSample::from_state(&measured);
         assert_eq!(sample, ChartSample { discharge_w: 12.0, charge_w: 0.0, gpu_w: 19.0 });
         assert_eq!(sample.peak(), 19.0);
+    }
+
+    #[test]
+    fn waking_the_monitor_ends_its_wait_early_and_only_once() {
+        let shared = Arc::new(Shared::new(VoltageHistory::load(None), true));
+
+        // Sent before the wait starts: must not be lost.
+        shared.wake_monitor();
+        assert!(shared.wait_for_next_sample(Duration::from_secs(30)));
+        // Consumed: the next wait runs its full length.
+        assert!(!shared.wait_for_next_sample(Duration::from_millis(20)));
+
+        // Sent from another thread while (or just before) waiting.
+        let waker = {
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.wake_monitor())
+        };
+        assert!(shared.wait_for_next_sample(Duration::from_secs(30)));
+        waker.join().unwrap();
     }
 
     #[test]

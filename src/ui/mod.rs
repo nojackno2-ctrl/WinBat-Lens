@@ -13,8 +13,6 @@ use std::time::Duration;
 use chrono::Local;
 use eframe::egui::{self, vec2, Align, Layout, RichText, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SetForegroundWindow};
 
 use crate::app_info;
@@ -62,6 +60,7 @@ impl Lifecycle {
         if self.shared.exit_requested.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.shared.wake_monitor();
         ctx.request_repaint();
 
         let lifecycle = self.clone();
@@ -70,6 +69,24 @@ impl Lifecycle {
             lifecycle.finalize();
             std::process::exit(0);
         });
+    }
+}
+
+/// 能量粒子的動畫時鐘：只在動畫播放時前進，暫停後從原處繼續，粒子不會跳位。
+#[derive(Default)]
+struct MotionClock {
+    elapsed: f64,
+    /// 上一個播放中畫面的時間；暫停時為 None，暫停期間因此不計入。
+    last_frame: Option<f64>,
+}
+
+impl MotionClock {
+    fn tick(&mut self, now: f64, playing: bool) -> f64 {
+        if let (true, Some(last)) = (playing, self.last_frame) {
+            self.elapsed += now - last;
+        }
+        self.last_frame = playing.then_some(now);
+        self.elapsed
     }
 }
 
@@ -96,6 +113,7 @@ pub struct App {
     auto_start: bool,
     /// 系統「在視窗內顯示動畫」設定；關閉時所有裝飾動畫靜止。
     animations: bool,
+    motion: MotionClock,
     actions: Vec<Action>,
     check_result: Option<Receiver<Result<BatteryReportData, String>>>,
     initial_check_started: bool,
@@ -190,6 +208,7 @@ impl App {
             tab: Tab::RealTime,
             auto_start: startup::is_auto_start_enabled(),
             animations: win::client_area_animation_enabled(),
+            motion: MotionClock::default(),
             actions: Vec::new(),
             check_result: None,
             initial_check_started: false,
@@ -224,13 +243,13 @@ impl App {
         // The app spends most of its life in the tray. Hand idle pages back to
         // the OS so the background working set stays small; they are reloaded
         // on demand when the user restores the window.
-        unsafe {
-            let _ = EmptyWorkingSet(GetCurrentProcess());
-        }
+        win::trim_working_set();
     }
 
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
-        self.shared.hidden.store(false, Ordering::SeqCst);
+        if self.shared.hidden.swap(false, Ordering::SeqCst) {
+            self.shared.wake_monitor();
+        }
         self.animations = win::client_area_animation_enabled();
 
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -749,6 +768,14 @@ impl App {
             ctx.request_repaint();
         }
 
+        // Decorative motion repaints the whole window 30 times a second, about
+        // ten times the cost of the once-a-second sample updates. It therefore
+        // only plays while the user is actually on this window and tab;
+        // otherwise the particles stay where they are.
+        let playing = self.animations && self.tab == Tab::RealTime && ui.input(|input| input.focused);
+        let motion_time = self.motion.tick(now, playing);
+        let motion_time = self.animations.then_some(motion_time);
+
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(BG_CARD).inner_margin(egui::Margin::symmetric(18, 12)))
             .show(ui, |ui| self.header(ui));
@@ -784,11 +811,9 @@ impl App {
                 top: 14,
                 bottom: 14,
             }))
-            .show(ui, |ui| self.tabs(ui, &live));
+            .show(ui, |ui| self.tabs(ui, &live, motion_time));
 
-        // Decorative motion only runs while its tab is on screen; otherwise
-        // the window repaints once a second, when a new sample arrives.
-        let animating = self.animations && self.tab == Tab::RealTime && live.state.is_some();
+        let animating = playing && live.state.is_some();
         drop(live);
 
         if self.check_result.is_some() {
@@ -799,7 +824,7 @@ impl App {
         }
     }
 
-    fn tabs(&mut self, ui: &mut egui::Ui, live: &Live) {
+    fn tabs(&mut self, ui: &mut egui::Ui, live: &Live, motion_time: Option<f64>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for tab in Tab::ALL {
@@ -817,7 +842,7 @@ impl App {
 
         let report = self.report.as_ref();
         match self.tab {
-            Tab::RealTime => tabs::real_time(ui, live, self.animations),
+            Tab::RealTime => tabs::real_time(ui, live, motion_time),
             Tab::HistoryLogs => tabs::history_logs(ui, live, &mut self.actions),
             Tab::VoltageHistory => tabs::voltage_history(ui, live, &mut self.actions),
             Tab::Diagnostics => tabs::diagnostics(ui, report),
@@ -878,6 +903,7 @@ mod tests {
             tab: Tab::RealTime,
             auto_start: false,
             animations: true,
+            motion: MotionClock::default(),
             actions: Vec::new(),
             check_result: None,
             initial_check_started: true,
@@ -1005,6 +1031,54 @@ mod tests {
         assert!(!closed.commands.contains(&ViewportCommand::Visible(false)));
         assert!(app.closing);
         assert!(app.lifecycle.finalized.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn motion_clock_resumes_where_it_paused() {
+        let mut clock = MotionClock::default();
+        assert_eq!(clock.tick(10.0, true), 0.0);
+        assert_eq!(clock.tick(10.5, true), 0.5);
+        // Paused, however long, does not move the particles...
+        assert_eq!(clock.tick(11.0, false), 0.5);
+        assert_eq!(clock.tick(60.0, false), 0.5);
+        // ...and neither does the frame that resumes.
+        assert_eq!(clock.tick(61.0, true), 0.5);
+        assert_eq!(clock.tick(61.25, true), 0.75);
+    }
+
+    #[test]
+    fn decorative_motion_only_drives_repaints_while_focused() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.first_window_frame = false;
+        feed(&app, "charging", 3);
+
+        let mut time = 0.0;
+        let mut settled_delay = |app: &mut App, focused: bool| {
+            // Enough frames for the entrance reveal and egui's own follow-up
+            // repaints to finish.
+            let mut delay = Duration::ZERO;
+            for _ in 0..6 {
+                time += 1.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1240.0, 800.0))),
+                    time: Some(time),
+                    focused,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.dashboard(ui));
+                output.textures_delta.clear();
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay
+        };
+
+        assert!(settled_delay(&mut app, true) <= Duration::from_millis(33));
+        assert_eq!(settled_delay(&mut app, false), Duration::MAX);
+        assert!(settled_delay(&mut app, true) <= Duration::from_millis(33));
+
+        app.tab = Tab::HistoryLogs;
+        assert_eq!(settled_delay(&mut app, true), Duration::MAX);
     }
 
     /// Lays out and tessellates every tab a few frames in a row.
