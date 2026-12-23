@@ -1,8 +1,18 @@
 # Project State & Handoff
 
+## 2026-12-23 Claude：發布 v2.0.2（預發行版）
+
+- 使用者要求「發布」。版本由 2.0.1 升為 2.0.2（`Cargo.toml`／`Cargo.lock`／README），內容為 `6a71ef6` 的效能最佳化；新增 `.github/release-notes/v2.0.2.md`，帶 `<!-- prerelease -->`（筆電實機仍未驗收）。
+- 本機 fmt、clippy、`cargo test --locked` 80/80 通過；CI run 51327681749 與 Release run 51327693109 全部成功；tag `v2.0.2` 指向 `80b1aac`。
+- 預發行 https://github.com/nojackno2-ctrl/WinBat-Lens/releases/tag/v2.0.2 。下載三個資產，SHA256 皆與 GitHub digest 一致，ZIP 內的 EXE 與 Portable EXE 相同：
+  - Portable EXE 8,930,816 bytes `f4e20219…d9ea`
+  - ZIP 4,201,736 bytes `6d7dd6ba…5600`
+  - Setup EXE 5,552,219 bytes `58821e68…a624`
+- 發行的 Portable EXE 已實際執行：`--background` 啟動、具名事件正常結束 (exit code 0)。未執行安裝程式；未簽章；未附 SHA256SUMS.txt。
+
 ## 2026-12-23 Claude：效能最佳化（記憶體、喚醒次數、背景重繪）
 
-- 使用者要求「最佳化」。先量測再修改；版本號維持 2.0.1，未發行新版。
+- 使用者要求「最佳化」。先量測再修改；之後以 v2.0.2 發布。
 - **字型改用唯讀檔案映射**（`win::map_file`、`ui/theme.rs`）：epaint 0.36.2 的 `blob_from_font_data` 會把 owned 字型整份再複製一次，21 MB 的 `msjh.ttc` 因此在堆積中有兩份。映射失敗時退回原本的整份讀取。
 - **監測執行緒不再每 100 ms 輪詢**（`monitor.rs`）：改以 Condvar 等待，由 `Shared::wake_monitor` 在托盤還原與結束時喚醒。日後若新增需要立即取樣的情境，必須呼叫它。
 - **`--background` 啟動補上工作集修剪**：原本只在 `hide_to_tray` 執行，背景啟動永遠走不到。
