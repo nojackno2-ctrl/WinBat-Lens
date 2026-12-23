@@ -13,11 +13,16 @@
   - 動畫成本：以同一個實驗版在失焦且動畫啟用時量得 181／205 Mcycles/s，關閉動畫為 18（各僅 1–2 次）；關閉 vsync 反而升至 366，故未採用。
 - 舊紀錄疑慮「隱藏 10 秒用掉 0.34 s CPU」：release 版未重現（約 0.04% 單核）。
 - 驗證：fmt、clippy `-D warnings`、`cargo test --locked` 80/80、`cargo build --release --locked` 通過。實機確認 `--background` 保持隱藏、具名事件還原、`WM_CLOSE` 隱藏至托盤且行程存活、具名事件正常結束 (exit code 0)。
+- 已提交並推送 `6a71ef6`；CI run 51324183846 全部成功（fmt、clippy、測試、release 建置）。
+- 真實視窗驗證（暫存目錄的 debug 探測版：最終程式碼加上 OpenGL 緩衝區讀回，強制開啟動畫並模擬焦點狀態）：畫面、中文字形、圖表與示範充電資料皆正常；失焦穩定後約 2 fps 且粒子保留在原位，聚焦後約 21 fps。中文字形另有 `mapped_system_fonts_cover_chinese` 測試。
 - **未驗證**：
-  - 最終版在「系統動畫開啟」時的端到端 CPU。量測後段 Windows 動畫設定為關閉（使用者設定，未更動），失焦停止重繪由單元測試 `decorative_motion_only_drives_repaints_while_focused` 驗證。
-  - 畫面目視：螢幕擷取失敗，中文字形以 `mapped_system_fonts_cover_chinese` 測試驗證。
+  - 最終 release 版在動畫開啟時的 CPU 用量（上列 Mcycles/s 來自實驗版）。
   - 電池相關路徑（本機無電池）。
-- 量測注意：`SPI_GETCLIENTAREAANIMATION` 關閉或視窗被遮住時不會有動畫重繪，可見模式數據會差十倍以上；`Process.MainWindowHandle` 可能抓到 winit 的 16×16 輔助視窗，須改用 `EnumWindows`。
+- 量測注意：
+  - Private 會隨執行波動（最終版隱藏時另量到 70.7 MB）；最穩定的指標是視窗顯示時三次都少約 42 MB，與兩份字型的大小相符。
+  - 比較可見模式前先讀 `SPI_GETCLIENTAREAANIMATION`：量測後段讀到為關閉（原因未查明，未更動），此時沒有動畫重繪，數據會差十倍以上。
+  - `Process.MainWindowHandle` 可能抓到 winit 的 16×16 輔助視窗，須改用 `EnumWindows`。`PrintWindow` 擷取本視窗時新舊版都曾得到全黑或全白，不能用來判斷畫面是否正常。
+  - winit 0.30.13 在 Windows 不支援 `Occluded` 事件，視窗被完全遮住不會自動停止重繪；失焦暫停正好補上這一點。
 - 待評估：NVML 每次取樣都會查詢獨顯功耗，在 Optimus 筆電上可能妨礙獨顯進入休眠；需要實機確認，本次未更動。
 
 ## 2026-10-23 Claude：發布 v2.0.1（預發行版）
